@@ -1,5 +1,10 @@
 // Mirrors agent/internal/metrics/types.go.
 
+export interface HostGPU {
+  name: string;
+  memTotal?: number;
+}
+
 export interface HostInfo {
   version: string;
   hostname: string;
@@ -10,6 +15,7 @@ export interface HostInfo {
   cores: number;
   memTotal: number;
   bootTime: number;
+  gpus?: HostGPU[];
 }
 
 export interface Disk {
@@ -24,6 +30,18 @@ export interface NetIface {
   iface: string;
   rx: number;
   tx: number;
+}
+
+export interface GPU {
+  index: number;
+  name: string;
+  temp: number;
+  util?: number;
+  memUsed?: number;
+  memTotal?: number;
+  power?: number;
+  powerLimit?: number;
+  fan?: number;
 }
 
 export interface Container {
@@ -50,6 +68,7 @@ export interface Sample {
   cpuSys: number;
   cpuIowait: number;
   cpuSteal: number;
+  cpuTemp?: number;
   load: [number, number, number];
   memUsed: number;
   memTotal: number;
@@ -63,6 +82,7 @@ export interface Sample {
   rx: number;
   tx: number;
   uptime: number;
+  gpus?: GPU[];
   containers?: Container[];
 }
 

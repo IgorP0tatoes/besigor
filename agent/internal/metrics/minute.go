@@ -14,13 +14,29 @@ type MinuteAggregator struct {
 	secs   float64
 
 	cpu, user, sys, iowait, steal float64
+	cpuTemp                       float64
+	cpuTempN                      int
 	load                          [3]float64
 	memUsed, buffCache, swapUsed  float64
 	readBytes, wrtBytes           uint64
 	net                           map[string]ifCounters
 	rx, tx                        uint64
+	gpus                          map[int]*gpuAcc
 	containers                    map[string]*containerAcc
 	last                          Sample
+}
+
+type gpuAcc struct {
+	n        int
+	temp     float64
+	util     float64
+	utilN    int
+	memUsed  float64
+	power    float64
+	powerN   int
+	fan      float64
+	fanN     int
+	last     GPU
 }
 
 type containerAcc struct {
@@ -42,7 +58,31 @@ func (a *MinuteAggregator) Add(iv Interval) (Sample, bool) {
 	if a.n == 0 {
 		a.bucket = bucket
 		a.net = map[string]ifCounters{}
+		a.gpus = map[int]*gpuAcc{}
 		a.containers = map[string]*containerAcc{}
+	}
+	for _, g := range iv.Live.GPUs {
+		acc := a.gpus[g.Index]
+		if acc == nil {
+			acc = &gpuAcc{}
+			a.gpus[g.Index] = acc
+		}
+		acc.n++
+		acc.temp += g.Temp
+		if g.Util != nil {
+			acc.util += *g.Util
+			acc.utilN++
+		}
+		acc.memUsed += float64(g.MemUsed)
+		if g.Power != nil {
+			acc.power += *g.Power
+			acc.powerN++
+		}
+		if g.Fan != nil {
+			acc.fan += *g.Fan
+			acc.fanN++
+		}
+		acc.last = g
 	}
 	for _, c := range iv.Live.Containers {
 		acc := a.containers[c.Name]
@@ -65,6 +105,10 @@ func (a *MinuteAggregator) Add(iv Interval) (Sample, bool) {
 	a.sys += s.CPUSys
 	a.iowait += s.CPUIowait
 	a.steal += s.CPUSteal
+	if s.CPUTemp != nil {
+		a.cpuTemp += *s.CPUTemp
+		a.cpuTempN++
+	}
 	for i := range a.load {
 		a.load[i] += s.Load[i]
 	}
@@ -107,9 +151,37 @@ func (a *MinuteAggregator) Flush() Sample {
 		Rx:        a.rx, Tx: a.tx,
 		Uptime: a.last.Uptime,
 	}
+	if a.cpuTempN > 0 {
+		out.CPUTemp = f64ptr(round1(a.cpuTemp / float64(a.cpuTempN)))
+	}
 	for _, name := range sortedKeys(a.net) {
 		c := a.net[name]
 		out.Net = append(out.Net, NetIface{Iface: name, Rx: c.rx, Tx: c.tx})
+	}
+	if len(a.gpus) > 0 {
+		out.GPUs = make([]GPU, 0, len(a.gpus))
+		for _, acc := range a.gpus {
+			g := acc.last
+			g.Temp = round1(acc.temp / float64(acc.n))
+			g.MemUsed = uint64(acc.memUsed / float64(acc.n))
+			if acc.utilN > 0 {
+				g.Util = f64ptr(round1(acc.util / float64(acc.utilN)))
+			} else {
+				g.Util = nil
+			}
+			if acc.powerN > 0 {
+				g.Power = f64ptr(round1(acc.power / float64(acc.powerN)))
+			} else {
+				g.Power = nil
+			}
+			if acc.fanN > 0 {
+				g.Fan = f64ptr(round1(acc.fan / float64(acc.fanN)))
+			} else {
+				g.Fan = nil
+			}
+			out.GPUs = append(out.GPUs, g)
+		}
+		sort.Slice(out.GPUs, func(i, j int) bool { return out.GPUs[i].Index < out.GPUs[j].Index })
 	}
 	if len(a.containers) > 0 {
 		out.Containers = make([]docker.Container, 0, len(a.containers))

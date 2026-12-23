@@ -27,6 +27,7 @@ func ReadHostInfo(p Paths, version string) HostInfo {
 	if up := uptime(p); up > 0 {
 		h.BootTime = time.Now().Unix() - int64(up)
 	}
+	h.GPUs = readHostGPUs(p)
 	return h
 }
 

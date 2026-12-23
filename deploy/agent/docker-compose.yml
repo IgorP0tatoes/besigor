@@ -12,9 +12,19 @@ services:
     environment:
       HUB_URL: https://monitor.example.com
       TOKEN: bsg_change_me
+      # Uncomment for NVIDIA GPU telemetry (requires nvidia-container-toolkit):
+      # NVIDIA_VISIBLE_DEVICES: all
+      # NVIDIA_DRIVER_CAPABILITIES: utility
     volumes:
       - /:/host:ro,rslave
       - /var/run/docker.sock:/var/run/docker.sock:ro
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [utility]
     logging:
       driver: json-file
       options: { max-size: "5m", max-file: "2" }

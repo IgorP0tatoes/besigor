@@ -86,6 +86,10 @@ const migrations: string[] = [
   -- 1: the agent may read docker.sock (containers, logs); 0: host metrics only
   ALTER TABLE servers ADD COLUMN docker INTEGER NOT NULL DEFAULT 1;
   `,
+  `
+  -- 1: enable NVIDIA GPU passthrough in generated compose/install command
+  ALTER TABLE servers ADD COLUMN gpu INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function openDb(path: string): DB {

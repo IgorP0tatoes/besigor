@@ -1,3 +1,8 @@
+export interface HostGPU {
+  name: string;
+  memTotal?: number;
+}
+
 export interface HostInfo {
   version: string;
   hostname: string;
@@ -8,6 +13,19 @@ export interface HostInfo {
   cores: number;
   memTotal: number;
   bootTime: number;
+  gpus?: HostGPU[];
+}
+
+export interface GPU {
+  index: number;
+  name: string;
+  temp: number;
+  util?: number;
+  memUsed?: number;
+  memTotal?: number;
+  power?: number;
+  powerLimit?: number;
+  fan?: number;
 }
 
 export interface Container {
@@ -33,6 +51,7 @@ export interface Sample {
   cpuSys: number;
   cpuIowait: number;
   cpuSteal: number;
+  cpuTemp?: number;
   load: [number, number, number];
   memUsed: number;
   memTotal: number;
@@ -46,6 +65,7 @@ export interface Sample {
   rx: number;
   tx: number;
   uptime: number;
+  gpus?: GPU[];
   containers?: Container[];
 }
 
@@ -61,10 +81,21 @@ export interface Server {
   live: Sample | null;
   outdated: boolean;
   docker: boolean;
+  gpu: boolean;
   traffic: { used: number; limit: number | null } | null;
 }
 
 export type RangeKey = '1h' | '12h' | '24h' | '1w' | '30d' | '1y';
+
+export interface GPUSeries {
+  index: number;
+  name: string;
+  memTotal: number;
+  temp: (number | null)[];
+  util: (number | null)[];
+  memUsed: (number | null)[];
+  power: (number | null)[];
+}
 
 export interface Series {
   range: RangeKey;
@@ -75,6 +106,7 @@ export interface Series {
   cpuSys: number[];
   cpuIowait: number[];
   cpuSteal: number[];
+  cpuTemp: (number | null)[];
   load1: number[];
   load5: number[];
   load15: number[];
@@ -89,6 +121,7 @@ export interface Series {
   tx: number[];
   disks: { mount: string; total: number; used: (number | null)[] }[];
   net: { iface: string; rx: (number | null)[]; tx: (number | null)[] }[];
+  gpus: GPUSeries[];
   containers: { name: string; cpu: (number | null)[]; mem: (number | null)[] }[];
 }
 

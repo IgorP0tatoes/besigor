@@ -4,7 +4,7 @@ import { api } from '../lib/api';
 import { fmtNumber } from '../lib/format';
 
 export type AlertType =
-  | 'status' | 'cpu' | 'ram' | 'disk' | 'load' | 'net'
+  | 'status' | 'cpu' | 'ram' | 'disk' | 'load' | 'net' | 'cpu_temp' | 'gpu_temp'
   | 'container_down' | 'container_restarts'
   | 'probe_down' | 'probe_latency' | 'probe_loss' | 'cert_expiry'
   | 'traffic_quota';
@@ -33,6 +33,8 @@ const HINTS: Record<AlertType, string> = {
   ram: 'Занятая память без кэша',
   cpu: 'Средняя загрузка за период',
   load: 'Load average на одно ядро',
+  cpu_temp: 'Температура процессора (при наличии датчика)',
+  gpu_temp: 'Максимальная температура среди видеокарт',
   net: 'Входящий + исходящий',
   container_down: 'Был запущен и остановился',
   container_restarts: 'Рестартов за период',

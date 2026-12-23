@@ -97,3 +97,42 @@ test('container stop and restart loop alerts', () => {
   assert.match(sent[2]!.text, /по кругу · 3 раз/);
   engine.stop();
 });
+
+test('cpu_temp and gpu_temp alerts fire, resolve and stay silent without sensors', () => {
+  const { db, sent, engine } = setup();
+  setAlert(db, 's1', { type: 'cpu_temp', enabled: true, value: 80, minutes: 1 });
+  setAlert(db, 's1', { type: 'gpu_temp', enabled: true, value: 75, minutes: 1 });
+  const t0 = 1_700_000_000;
+
+  // Samples without sensors must not trigger anything
+  for (let t = t0; t <= t0 + 70; t += 10) bus.publish({ type: 'live', serverId: 's1', sample: sample(t, 10) });
+  engine.tick(t0 + 70);
+  assert.equal(sent.length, 0);
+
+  // Hot CPU + GPU for >1 min -> both fire
+  for (let t = t0 + 80; t <= t0 + 160; t += 10) {
+    bus.publish({
+      type: 'live',
+      serverId: 's1',
+      sample: { ...sample(t, 50), cpuTemp: 88, gpus: [{ index: 0, name: 'GPU0', temp: 82 }] },
+    });
+  }
+  engine.tick(t0 + 160);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.some((m) => /температура cpu.*88.*°C/i.test(m.text)));
+  assert.ok(sent.some((m) => /температура gpu.*82.*°C/i.test(m.text)));
+
+  // Cool down -> both resolve
+  for (let t = t0 + 170; t <= t0 + 250; t += 10) {
+    bus.publish({
+      type: 'live',
+      serverId: 's1',
+      sample: { ...sample(t, 10), cpuTemp: 55, gpus: [{ index: 0, name: 'GPU0', temp: 45 }] },
+    });
+  }
+  engine.tick(t0 + 250);
+  assert.equal(sent.length, 4);
+  assert.match(sent[2]!.text, /в норме/);
+  assert.match(sent[3]!.text, /в норме/);
+  engine.stop();
+});

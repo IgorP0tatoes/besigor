@@ -3,15 +3,15 @@
 // The script carries the hub URL and image; the token comes as an argument,
 // so the script itself holds no secrets and is the same for every server.
 
-export function installCommand(hubUrl: string, token: string, docker = true) {
-  return `curl -fsSL ${hubUrl}/install.sh | sudo bash -s -- --token ${token}${docker ? '' : ' --no-containers'}`;
+export function installCommand(hubUrl: string, token: string, docker = true, gpu = false) {
+  return `curl -fsSL ${hubUrl}/install.sh | sudo bash -s -- --token ${token}${docker ? '' : ' --no-containers'}${gpu ? ' --gpu' : ''}`;
 }
 
 export function installScript(hubUrl: string, image: string, version: string) {
   return `#!/usr/bin/env bash
 # besigor agent installer — ${hubUrl}
 #   install / update:  curl -fsSL ${hubUrl}/install.sh | sudo bash -s -- --token <TOKEN>
-#   without access to Docker containers: add --no-containers
+#   options:           --no-containers (no docker.sock), --gpu / --no-gpu (NVIDIA GPU)
 #   remove:            curl -fsSL ${hubUrl}/install.sh | sudo bash -s -- --uninstall
 set -euo pipefail
 
@@ -22,6 +22,7 @@ NAME="besigor-agent"
 TOKEN=""
 UNINSTALL=0
 CONTAINERS=1
+GPU_MODE="auto"
 
 say()  { printf '\\033[1;35m›\\033[0m %s\\n' "$*"; }
 ok()   { printf '\\033[1;32m✓\\033[0m %s\\n' "$*"; }
@@ -33,7 +34,9 @@ while [ $# -gt 0 ]; do
     --token=*) TOKEN="\${1#*=}"; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --no-containers) CONTAINERS=0; shift ;;
-    -h|--help) sed -n '2,4p' "$0" 2>/dev/null || true; exit 0 ;;
+    --gpu) GPU_MODE="on"; shift ;;
+    --no-gpu) GPU_MODE="off"; shift ;;
+    -h|--help) sed -n '2,5p' "$0" 2>/dev/null || true; exit 0 ;;
     *) fail "Неизвестный параметр: $1" ;;
   esac
 done
@@ -71,6 +74,26 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 docker info >/dev/null 2>&1 || fail "Docker установлен, но не запущен (systemctl start docker)"
 
+has_nvidia_docker() {
+  command -v nvidia-smi >/dev/null 2>&1 || return 1
+  local runtimes
+  runtimes="$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)"
+  grep -qi '"nvidia"' <<<"$runtimes"
+}
+
+USE_GPU=0
+if [ "$GPU_MODE" = "on" ]; then
+  if ! has_nvidia_docker; then
+    fail "Флаг --gpu требует nvidia-smi и настроенный nvidia-container-toolkit в Docker"
+  fi
+  USE_GPU=1
+elif [ "$GPU_MODE" = "auto" ]; then
+  if has_nvidia_docker; then
+    USE_GPU=1
+    say "Обнаружена NVIDIA GPU (nvidia-container-toolkit) — включаю мониторинг видеокарт"
+  fi
+fi
+
 SOCK_VOLUME=""
 SOCK_ARG=()
 if [ "$CONTAINERS" -eq 1 ]; then
@@ -78,10 +101,27 @@ if [ "$CONTAINERS" -eq 1 ]; then
   SOCK_ARG=(-v /var/run/docker.sock:/var/run/docker.sock:ro)
 fi
 
+GPU_ENV=""
+GPU_DEPLOY=""
+GPU_RUN_ARG=()
+if [ "$USE_GPU" -eq 1 ]; then
+  GPU_ENV="      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: utility"
+  GPU_DEPLOY="    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]"
+  GPU_RUN_ARG=(--gpus all -e NVIDIA_DRIVER_CAPABILITIES=utility)
+fi
+
 say "Готовлю $DIR"
 mkdir -p "$DIR"
 umask 077
-cat > "$DIR/docker-compose.yml" <<EOF
+{
+  cat <<YAML
 services:
   $NAME:
     image: $IMAGE
@@ -94,13 +134,20 @@ services:
     environment:
       HUB_URL: $HUB_URL
       TOKEN: $TOKEN
+YAML
+  if [ -n "$GPU_ENV" ]; then printf '%s\\n' "$GPU_ENV"; fi
+  cat <<YAML
     volumes:
       - /:/host:ro,rslave
-$SOCK_VOLUME
+YAML
+  if [ -n "$SOCK_VOLUME" ]; then printf '%s\\n' "$SOCK_VOLUME"; fi
+  if [ -n "$GPU_DEPLOY" ]; then printf '%s\\n' "$GPU_DEPLOY"; fi
+  cat <<YAML
     logging:
       driver: json-file
       options: { max-size: "5m", max-file: "2" }
-EOF
+YAML
+} > "$DIR/docker-compose.yml"
 chmod 600 "$DIR/docker-compose.yml"
 
 say "Скачиваю $IMAGE"
@@ -115,7 +162,7 @@ else
   docker run -d --name "$NAME" --restart unless-stopped --network host --pid host \\
     --cap-add NET_RAW --security-opt no-new-privileges:true \\
     -e HUB_URL="$HUB_URL" -e TOKEN="$TOKEN" \\
-    -v /:/host:ro,rslave "\${SOCK_ARG[@]}" \\
+    -v /:/host:ro,rslave "\${SOCK_ARG[@]}" "\${GPU_RUN_ARG[@]}" \\
     --log-opt max-size=5m --log-opt max-file=2 "$IMAGE" >/dev/null
 fi
 
@@ -125,6 +172,7 @@ for _ in $(seq 1 30); do
   if grep -q "connected to hub" <<<"$LOGS"; then
     ok "Агент подключился к $HUB_URL — сервер уже в панели"
     [ "$CONTAINERS" -eq 1 ] || echo "  доступ к Docker-контейнерам выключен"
+    [ "$USE_GPU" -eq 0 ] || echo "  мониторинг NVIDIA GPU включён"
     echo "  обновить: повторите эту же команду;  удалить: ... | sudo bash -s -- --uninstall"
     exit 0
   fi

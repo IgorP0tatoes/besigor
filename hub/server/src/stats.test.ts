@@ -46,3 +46,39 @@ test('rollup and query produce rates per second', () => {
   assert.equal(s.rx[0], 10, '600 bytes per minute = 10 B/s');
   assert.equal(s.disks[0]?.used.length, 15);
 });
+
+test('cpuTemp and gpus merge, rollup and query series with sparse gaps', () => {
+  const db = openDb(':memory:');
+  const now = 1_700_003_600;
+  const base = Math.floor((now - 1800) / 900) * 900;
+  const recs: Sample[] = [
+    sample(base), // old agent without sensors
+    {
+      ...sample(base + 60),
+      cpuTemp: 50,
+      gpus: [{ index: 0, name: 'NVIDIA P104-100', temp: 40, util: 20, memUsed: 1000, memTotal: 8000, power: 40, powerLimit: 135, fan: 30 }],
+    },
+    {
+      ...sample(base + 120),
+      cpuTemp: 60,
+      gpus: [{ index: 0, name: 'NVIDIA P104-100', temp: 50, util: 40, memUsed: 3000, memTotal: 8000, power: 60, powerLimit: 135, fan: 50 }],
+    },
+  ];
+  insertMinutes(db, 's', recs);
+  rollup(db, now);
+
+  const row = db.prepare('SELECT data FROM stats_15m WHERE ts = ?').get(base) as { data: string };
+  const merged = JSON.parse(row.data) as Sample;
+  assert.equal(merged.cpuTemp, 55);
+  assert.equal(merged.gpus?.length, 1);
+  assert.equal(merged.gpus![0]!.temp, 45);
+  assert.equal(merged.gpus![0]!.util, 30);
+  assert.equal(merged.gpus![0]!.memUsed, 2000);
+  assert.equal(merged.gpus![0]!.power, 50);
+
+  const s = querySeries(db, 's', '1h', now);
+  assert.deepEqual(s.cpuTemp, [null, 50, 60]);
+  assert.equal(s.gpus.length, 1);
+  assert.deepEqual(s.gpus[0]!.temp, [null, 40, 50]);
+  assert.deepEqual(s.gpus[0]!.util, [null, 20, 40]);
+});

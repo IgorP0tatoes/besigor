@@ -5,10 +5,10 @@ import { Chart, type ChartLine } from '../components/Chart';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { Dialog, StatusDot, useToast } from '../components/ui';
 import { api } from '../lib/api';
-import { bitsParts, bytesParts, fmtAgo, fmtBits, fmtBytes, fmtNumber, fmtRate, fmtUptime, pct } from '../lib/format';
+import { bitsParts, bytesParts, fmtAgo, fmtBits, fmtBytes, fmtNumber, fmtRate, fmtTemp, fmtUptime, fmtWatts, level, pct, plural, tempLevel } from '../lib/format';
 import { useHub } from '../lib/hub';
-import type { RangeKey, Series, Server } from '../lib/types';
-import { DockerChoice, InstallSteps, type TokenResult } from './AddServer';
+import type { GPU, RangeKey, Series, Server } from '../lib/types';
+import { DockerChoice, GpuChoice, InstallSteps, type TokenResult } from './AddServer';
 import { AlertsPanel } from './AlertsPanel';
 import { Containers } from './Containers';
 import { Probes } from './Probes';
@@ -36,9 +36,15 @@ const C = {
 };
 const PALETTE = [C.violet, C.teal, C.amber, C.pink, C.blue, C.green, C.lilac];
 
-const fmtPctAxis = (v: number) => fmtNumber(v, 0) + ' %';
-const fmtPctVal = (v: number) => fmtNumber(v, 1) + ' %';
+const fmtPctAxis = (v: number) => fmtNumber(v, 0) + '\u00a0%';
+const fmtPctVal = (v: number) => fmtNumber(v, 1) + '\u00a0%';
 const fmtLoad = (v: number) => fmtNumber(v, 2);
+const fmtTempVal = (v: number) => fmtTemp(v, 1);
+
+function tempTextClass(t: number) {
+  const lv = tempLevel(t);
+  return lv ? `${lv}-text` : '';
+}
 
 function Stat({ label, children, sub }: { label: string; children: ReactNode; sub?: ReactNode }) {
   return (
@@ -136,10 +142,36 @@ function Charts({ s }: { s: Series }) {
       { label: `${n.iface} ↓`, color: PALETTE[(i * 2) % PALETTE.length]!, values: n.rx },
       { label: `${n.iface} ↑`, color: PALETTE[(i * 2 + 1) % PALETTE.length]!, values: n.tx, dash: true },
     ]);
+    const hasCpuTemp = (s.cpuTemp ?? []).some((v) => v != null);
+    const gpusList = s.gpus ?? [];
+    const temps: ChartLine[] = [];
+    if (hasCpuTemp) {
+      temps.push({ label: 'CPU', color: C.amber, values: s.cpuTemp, fill: gpusList.length === 0 });
+    }
+    const gpuTempPalette = [C.teal, C.violet, C.pink, C.blue, C.green, C.lilac];
+    gpusList.forEach((g, i) => {
+      const label = gpusList.length > 1 ? `GPU ${g.index} · ${g.name}` : g.name;
+      temps.push({ label, color: gpuTempPalette[i % gpuTempPalette.length]!, values: g.temp, fill: !hasCpuTemp && i === 0 });
+    });
+    const gpuLoad: ChartLine[] = [];
+    gpusList.forEach((g, i) => {
+      const prefix = gpusList.length > 1 ? `GPU ${g.index} · ` : '';
+      if (g.util.some((v) => v != null)) {
+        gpuLoad.push({ label: `${prefix}Ядро`, color: PALETTE[(i * 2) % PALETTE.length]!, values: g.util, fill: i === 0 });
+      }
+      if (g.memTotal > 0 && g.memUsed.some((v) => v != null)) {
+        gpuLoad.push({
+          label: `${prefix}VRAM`,
+          color: PALETTE[(i * 2 + 1) % PALETTE.length]!,
+          values: g.memUsed.map((v) => (v == null ? null : pct(v, g.memTotal))),
+          dash: true,
+        });
+      }
+    });
     const top = s.containers.slice(0, 6);
     const ctCpu: ChartLine[] = top.map((c, i) => ({ label: c.name, color: PALETTE[i % PALETTE.length]!, values: c.cpu }));
     const ctMem: ChartLine[] = top.map((c, i) => ({ label: c.name, color: PALETTE[i % PALETTE.length]!, values: c.mem }));
-    return { cpu, load, mem, swap, disks, io, net, ifaces, ctCpu, ctMem };
+    return { cpu, load, mem, swap, disks, io, net, ifaces, temps, gpuLoad, ctCpu, ctMem };
   }, [s]);
 
   const common = { ts: s.ts, step: s.step };
@@ -151,6 +183,16 @@ function Charts({ s }: { s: Series }) {
       <ChartCard title="Память" hint={`из ${fmtBytes(s.memTotal)}`} empty={empty}>
         <Chart {...common} lines={charts.mem} format={fmtPctVal} yMax={100} />
       </ChartCard>
+      {charts.temps.length > 0 && (
+        <ChartCard title="Температура" hint="°C" empty={empty}>
+          <Chart {...common} lines={charts.temps} format={fmtTempVal} />
+        </ChartCard>
+      )}
+      {charts.gpuLoad.length > 0 && (
+        <ChartCard title="Видеокарта" hint="% загрузки и VRAM" empty={empty}>
+          <Chart {...common} lines={charts.gpuLoad} format={fmtPctVal} yMax={100} />
+        </ChartCard>
+      )}
       <ChartCard title="Сеть" hint="все физические интерфейсы" empty={empty}>
         <Chart {...common} lines={charts.net} format={fmtBits} />
       </ChartCard>
@@ -187,12 +229,97 @@ function Charts({ s }: { s: Series }) {
   );
 }
 
+function GpuTable({ list }: { list: GPU[] }) {
+  const totalPower = list.reduce((sum, g) => sum + (g.power ?? 0), 0);
+  const hasPower = list.some((g) => typeof g.power === 'number');
+  const hint = [
+    `${list.length}\u00a0${plural(list.length, 'карта', 'карты', 'карт')}`,
+    hasPower ? `всего ${fmtWatts(totalPower)}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return (
+    <section className="glass containers rise">
+      <div className="chart-head">
+        <h2>Видеокарты</h2>
+        <span className="hint">{hint}</span>
+      </div>
+      <div className="table-wrap" style={{ padding: 0 }}>
+        <table className="servers">
+          <thead>
+            <tr>
+              <th>Видеокарта</th>
+              <th>Температура</th>
+              <th>Загрузка</th>
+              <th className="r">VRAM</th>
+              <th className="r">Питание</th>
+              <th className="r">Кулер</th>
+            </tr>
+          </thead>
+          <tbody>
+            {list.map((g) => {
+              const lv = tempLevel(g.temp);
+              return (
+                <tr key={g.index} style={{ cursor: 'default' }}>
+                  <td>
+                    <div className="ct-name">{g.name}</div>
+                    <div className="faint ct-image">GPU #{g.index}</div>
+                  </td>
+                  <td>
+                    <span className={`tag num ${lv || 'ok'}`}>{fmtTemp(g.temp)}</span>
+                  </td>
+                  <td>
+                    {typeof g.util === 'number' ? (
+                      <div className="mini-meter">
+                        <span className="num">{fmtNumber(g.util, 0)}&nbsp;%</span>
+                        <div className={`bar ${level(g.util)}`}>
+                          <i style={{ width: `${Math.min(100, g.util)}%` }} />
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="faint">—</span>
+                    )}
+                  </td>
+                  <td className="r num">
+                    {g.memTotal ? (
+                      <>
+                        {fmtBytes(g.memUsed ?? 0)} <span className="faint">/ {fmtBytes(g.memTotal)}</span>
+                      </>
+                    ) : (
+                      <span className="faint">—</span>
+                    )}
+                  </td>
+                  <td className="r num">
+                    {typeof g.power === 'number' ? (
+                      <>
+                        {fmtWatts(g.power)}
+                        {typeof g.powerLimit === 'number' && g.powerLimit > 0 ? (
+                          <span className="faint"> / {fmtWatts(g.powerLimit)}</span>
+                        ) : null}
+                      </>
+                    ) : (
+                      <span className="faint">—</span>
+                    )}
+                  </td>
+                  <td className="r num">{typeof g.fan === 'number' ? `${fmtNumber(g.fan, 0)}\u00a0%` : <span className="faint">—</span>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 function Manage({ server }: { server: Server }) {
   const nav = useNavigate();
   const [dialog, setDialog] = useState<'rename' | 'token' | 'delete' | null>(null);
   const [name, setName] = useState(server.name);
   const [token, setToken] = useState<TokenResult | null>(null);
   const [docker, setDocker] = useState(server.docker);
+  const [gpu, setGpu] = useState(server.gpu);
   const [toast, show] = useToast();
 
   const close = () => {
@@ -210,6 +337,7 @@ function Manage({ server }: { server: Server }) {
           className="btn btn-sm"
           onClick={() => {
             setDocker(server.docker);
+            setGpu(server.gpu);
             setDialog('token');
           }}
         >
@@ -252,13 +380,17 @@ function Manage({ server }: { server: Server }) {
           <h2>Новый токен</h2>
           {!token ? (
             <>
-              <p>Старый токен перестанет работать, агент «{server.name}» отключится до перезапуска с новым токеном. Здесь же можно включить или выключить доступ к Docker.</p>
+              <p>Старый токен перестанет работать, агент «{server.name}» отключится до перезапуска с новым токеном. Здесь же можно поменять доступ к Docker и NVIDIA GPU.</p>
               <DockerChoice value={docker} onChange={setDocker} />
+              <div className="field" style={{ marginTop: 14 }}>
+                <label>Видеокарты NVIDIA</label>
+                <GpuChoice value={gpu} onChange={setGpu} />
+              </div>
               <div className="dialog-actions">
                 <button className="btn btn-ghost" onClick={close}>
                   Отмена
                 </button>
-                <button className="btn btn-primary" onClick={async () => setToken(await api<TokenResult>(`/api/servers/${server.id}/token`, { method: 'POST', json: { docker } }))}>
+                <button className="btn btn-primary" onClick={async () => setToken(await api<TokenResult>(`/api/servers/${server.id}/token`, { method: 'POST', json: { docker, gpu } }))}>
                   Выпустить
                 </button>
               </div>
@@ -328,6 +460,7 @@ export function ServerPage() {
   const l = server.online ? server.live : null;
   const h = server.host;
   const root = l?.disks?.find((d) => d.mount === '/') ?? l?.disks?.[0];
+  const gpuChips = (l?.gpus?.length ? l.gpus : h?.gpus) ?? [];
 
   return (
     <main className="page">
@@ -354,6 +487,12 @@ export function ServerPage() {
               </span>
             )}
             {h?.cpuModel && <span className="tag">{h.cpuModel}</span>}
+            {gpuChips.map((g, idx) => (
+              <span key={idx} className="tag">
+                {g.name}
+                {g.memTotal ? ` · ${fmtBytes(g.memTotal)}` : ''}
+              </span>
+            ))}
             {server.ip && <span className="tag num">{server.ip}</span>}
             {h && <span className={`tag ${server.outdated ? 'warn' : ''}`}>агент {h.version}</span>}
             {!server.docker && <span className="tag">без доступа к Docker</span>}
@@ -362,10 +501,32 @@ export function ServerPage() {
       </div>
 
       <div className="stats-row">
-        <Stat label="Процессор" sub={l ? `steal ${fmtNumber(l.cpuSteal, 1)} % · iowait ${fmtNumber(l.cpuIowait, 1)} %` : undefined}>
+        <Stat label="Процессор" sub={l ? `steal ${fmtNumber(l.cpuSteal, 1)}\u00a0% · iowait ${fmtNumber(l.cpuIowait, 1)}\u00a0%` : undefined}>
           {l ? <AnimatedNumber value={l.cpu} format={(v) => fmtNumber(v, 1)} /> : '—'}
           {l && <small>%</small>}
         </Stat>
+        {l && typeof l.cpuTemp === 'number' && (
+          <Stat label="Температура CPU" sub={l.cpuTemp >= 85 ? 'перегрев' : l.cpuTemp >= 70 ? 'повышенная' : 'в норме'}>
+            <span className={tempTextClass(l.cpuTemp)}>
+              <AnimatedNumber value={l.cpuTemp} format={(v) => fmtNumber(v, 0)} />
+              <small>°C</small>
+            </span>
+          </Stat>
+        )}
+        {l?.gpus?.map((g) => {
+          const subParts: string[] = [];
+          if (typeof g.util === 'number') subParts.push(`${fmtNumber(g.util, 0)}\u00a0%`);
+          if (g.memTotal) subParts.push(`${fmtBytes(g.memUsed ?? 0)} / ${fmtBytes(g.memTotal)}`);
+          if (typeof g.power === 'number') subParts.push(fmtWatts(g.power));
+          return (
+            <Stat key={g.index} label={l.gpus!.length > 1 ? `GPU ${g.index}` : 'Видеокарта'} sub={subParts.join(' · ') || g.name}>
+              <span className={tempTextClass(g.temp)}>
+                <AnimatedNumber value={g.temp} format={(v) => fmtNumber(v, 0)} />
+                <small>°C</small>
+              </span>
+            </Stat>
+          );
+        })}
         <Stat label="Память" sub={l ? `${fmtBytes(l.memUsed)} из ${fmtBytes(l.memTotal)}` : undefined}>
           {l ? <AnimatedNumber value={pct(l.memUsed, l.memTotal)} format={(v) => fmtNumber(v, 1)} /> : '—'}
           {l && <small>%</small>}
@@ -407,6 +568,7 @@ export function ServerPage() {
       </div>
       {series ? <Charts s={series} /> : <div className="charts" style={{ minHeight: 300 }} />}
 
+      {l?.gpus && l.gpus.length > 0 && <GpuTable list={l.gpus} />}
       {server.live?.containers && server.live.containers.length > 0 && (
         <Containers serverId={server.id} list={server.live.containers} online={server.online} logs={server.docker} />
       )}

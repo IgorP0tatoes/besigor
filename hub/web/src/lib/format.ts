@@ -67,6 +67,14 @@ export function level(p: number, warn = 75, bad = 90): '' | 'warn' | 'bad' {
   return p >= bad ? 'bad' : p >= warn ? 'warn' : '';
 }
 
+export function tempLevel(t: number): '' | 'warn' | 'bad' {
+  return t >= 85 ? 'bad' : t >= 70 ? 'warn' : '';
+}
+
+export const fmtTemp = (v: number, digits = 0) => fmtNumber(v, digits) + NBSP + '°C';
+
+export const fmtWatts = (v: number) => fmtNumber(v, v >= 100 ? 0 : 1) + NBSP + 'Вт';
+
 export function plural(n: number, one: string, few: string, many: string) {
   const m10 = n % 10;
   const m100 = n % 100;

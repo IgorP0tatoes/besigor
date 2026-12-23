@@ -1,5 +1,5 @@
 import type { DB } from './db.js';
-import { RESOLUTION_SECONDS, type Container, type Resolution, type Sample } from './types.js';
+import { RESOLUTION_SECONDS, type Container, type GPU, type Resolution, type Sample } from './types.js';
 
 const AVG_FIELDS = ['cpu', 'cpuUser', 'cpuSys', 'cpuIowait', 'cpuSteal', 'memUsed', 'memBuffCache', 'swapUsed', 'diskRead', 'diskWrite'] as const;
 
@@ -14,9 +14,15 @@ export function mergeSamples(records: Sample[], ts: number): Sample {
   const out: Sample = { ...last, ts, load: [0, 0, 0], rx: 0, tx: 0, net: [] };
   for (const f of AVG_FIELDS) out[f] = 0;
   const net = new Map<string, { rx: number; tx: number }>();
+  let cpuTempSum = 0;
+  let cpuTempN = 0;
   for (const r of records) {
     for (const f of AVG_FIELDS) out[f] += r[f] ?? 0;
     for (let i = 0; i < 3; i++) out.load[i]! += r.load?.[i] ?? 0;
+    if (typeof r.cpuTemp === 'number') {
+      cpuTempSum += r.cpuTemp;
+      cpuTempN++;
+    }
     out.rx += r.rx ?? 0;
     out.tx += r.tx ?? 0;
     for (const ni of r.net ?? []) {
@@ -27,10 +33,62 @@ export function mergeSamples(records: Sample[], ts: number): Sample {
     }
   }
   for (const f of AVG_FIELDS) out[f] = round(out[f] / n, f.startsWith('cpu') ? 2 : 0);
+  if (cpuTempN > 0) out.cpuTemp = round(cpuTempSum / cpuTempN, 1);
+  else delete out.cpuTemp;
   out.load = out.load.map((v) => round(v / n, 2)) as Sample['load'];
   out.net = [...net.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([iface, c]) => ({ iface, ...c }));
+  out.gpus = mergeGPUs(records);
+  if (!out.gpus) delete out.gpus;
   out.containers = mergeContainers(records);
   return out;
+}
+
+function mergeGPUs(records: Sample[]): GPU[] | undefined {
+  const acc = new Map<
+    number,
+    { n: number; temp: number; util: number; utilN: number; memUsed: number; power: number; powerN: number; fan: number; fanN: number; last: GPU }
+  >();
+  for (const r of records) {
+    for (const g of r.gpus ?? []) {
+      const a = acc.get(g.index) ?? { n: 0, temp: 0, util: 0, utilN: 0, memUsed: 0, power: 0, powerN: 0, fan: 0, fanN: 0, last: g };
+      a.n++;
+      a.temp += g.temp;
+      if (typeof g.util === 'number') {
+        a.util += g.util;
+        a.utilN++;
+      }
+      a.memUsed += g.memUsed ?? 0;
+      if (typeof g.power === 'number') {
+        a.power += g.power;
+        a.powerN++;
+      }
+      if (typeof g.fan === 'number') {
+        a.fan += g.fan;
+        a.fanN++;
+      }
+      a.last = g;
+      acc.set(g.index, a);
+    }
+  }
+  if (!acc.size) return undefined;
+  return [...acc.values()]
+    .map((a) => {
+      const out: GPU = {
+        index: a.last.index,
+        name: a.last.name,
+        temp: round(a.temp / a.n, 1),
+      };
+      if (a.utilN > 0) out.util = round(a.util / a.utilN, 1);
+      if (a.last.memTotal) {
+        out.memUsed = Math.round(a.memUsed / a.n);
+        out.memTotal = a.last.memTotal;
+      }
+      if (a.powerN > 0) out.power = round(a.power / a.powerN, 1);
+      if (typeof a.last.powerLimit === 'number') out.powerLimit = a.last.powerLimit;
+      if (a.fanN > 0) out.fan = round(a.fan / a.fanN, 1);
+      return out;
+    })
+    .sort((x, y) => x.index - y.index);
 }
 
 function mergeContainers(records: Sample[]): Container[] | undefined {
@@ -129,6 +187,16 @@ export const RANGES = {
 
 export type RangeKey = keyof typeof RANGES;
 
+export interface GPUSeries {
+  index: number;
+  name: string;
+  memTotal: number;
+  temp: (number | null)[];
+  util: (number | null)[];
+  memUsed: (number | null)[];
+  power: (number | null)[];
+}
+
 /** Column-oriented series, ready for uPlot. Byte counters become bytes/s. */
 export interface Series {
   range: RangeKey;
@@ -139,6 +207,7 @@ export interface Series {
   cpuSys: number[];
   cpuIowait: number[];
   cpuSteal: number[];
+  cpuTemp: (number | null)[];
   load1: number[];
   load5: number[];
   load15: number[];
@@ -153,6 +222,7 @@ export interface Series {
   tx: number[];
   disks: { mount: string; total: number; used: (number | null)[] }[];
   net: { iface: string; rx: (number | null)[]; tx: (number | null)[] }[];
+  gpus: GPUSeries[];
   containers: { name: string; cpu: (number | null)[]; mem: (number | null)[] }[];
 }
 
@@ -163,13 +233,14 @@ export function querySeries(db: DB, serverId: string, range: RangeKey, now = Mat
     .prepare(`SELECT data FROM stats_${res} WHERE server_id = ? AND ts >= ? ORDER BY ts`)
     .all(serverId, now - seconds) as { data: string }[];
   const s: Series = {
-    range, step, ts: [], cpu: [], cpuUser: [], cpuSys: [], cpuIowait: [], cpuSteal: [],
+    range, step, ts: [], cpu: [], cpuUser: [], cpuSys: [], cpuIowait: [], cpuSteal: [], cpuTemp: [],
     load1: [], load5: [], load15: [], memUsed: [], memBuffCache: [], memTotal: 0, swapUsed: [], swapTotal: 0,
-    diskRead: [], diskWrite: [], rx: [], tx: [], disks: [], net: [], containers: [],
+    diskRead: [], diskWrite: [], rx: [], tx: [], disks: [], net: [], gpus: [], containers: [],
   };
   const conts = new Map<string, Series['containers'][number]>();
   const disks = new Map<string, Series['disks'][number]>();
   const nets = new Map<string, Series['net'][number]>();
+  const gpus = new Map<number, GPUSeries>();
   rows.forEach((row, i) => {
     const r = JSON.parse(row.data) as Sample;
     s.ts.push(r.ts);
@@ -178,6 +249,7 @@ export function querySeries(db: DB, serverId: string, range: RangeKey, now = Mat
     s.cpuSys.push(r.cpuSys);
     s.cpuIowait.push(r.cpuIowait);
     s.cpuSteal.push(r.cpuSteal);
+    s.cpuTemp.push(typeof r.cpuTemp === 'number' ? r.cpuTemp : null);
     s.load1.push(r.load?.[0] ?? 0);
     s.load5.push(r.load?.[1] ?? 0);
     s.load15.push(r.load?.[2] ?? 0);
@@ -208,6 +280,29 @@ export function querySeries(db: DB, serverId: string, range: RangeKey, now = Mat
       e.rx[i] = Math.round(n.rx / step);
       e.tx[i] = Math.round(n.tx / step);
     }
+    for (const g of r.gpus ?? []) {
+      let e = gpus.get(g.index);
+      if (!e) {
+        gpus.set(
+          g.index,
+          (e = {
+            index: g.index,
+            name: g.name,
+            memTotal: g.memTotal ?? 0,
+            temp: new Array(i).fill(null),
+            util: new Array(i).fill(null),
+            memUsed: new Array(i).fill(null),
+            power: new Array(i).fill(null),
+          }),
+        );
+      }
+      e.name = g.name;
+      if (g.memTotal) e.memTotal = g.memTotal;
+      e.temp[i] = g.temp;
+      e.util[i] = typeof g.util === 'number' ? g.util : null;
+      e.memUsed[i] = typeof g.memUsed === 'number' && (g.memTotal ?? 0) > 0 ? g.memUsed : null;
+      e.power[i] = typeof g.power === 'number' ? g.power : null;
+    }
   });
   const len = s.ts.length;
   for (const d of disks.values()) d.used.length = len;
@@ -218,6 +313,21 @@ export function querySeries(db: DB, serverId: string, range: RangeKey, now = Mat
   // sparse arrays → explicit nulls so JSON keeps the gaps
   s.disks = [...disks.values()].map((d) => ({ ...d, used: Array.from(d.used, (v) => v ?? null) }));
   s.net = [...nets.values()].map((n) => ({ iface: n.iface, rx: Array.from(n.rx, (v) => v ?? null), tx: Array.from(n.tx, (v) => v ?? null) }));
+  s.gpus = [...gpus.values()]
+    .sort((a, b) => a.index - b.index)
+    .map((g) => {
+      g.temp.length = len;
+      g.util.length = len;
+      g.memUsed.length = len;
+      g.power.length = len;
+      return {
+        ...g,
+        temp: Array.from(g.temp, (v) => v ?? null),
+        util: Array.from(g.util, (v) => v ?? null),
+        memUsed: Array.from(g.memUsed, (v) => v ?? null),
+        power: Array.from(g.power, (v) => v ?? null),
+      };
+    });
   // the busiest containers first; charts show the top few
   const avg = (a: (number | null)[]) => a.reduce<number>((sum, v) => sum + (v ?? 0), 0) / Math.max(1, a.length);
   s.containers = [...conts.values()]

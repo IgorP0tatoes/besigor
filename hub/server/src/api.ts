@@ -20,6 +20,7 @@ interface ServerRow {
   last_seen: number | null;
   sort: number;
   docker: number;
+  gpu: number;
 }
 
 const newToken = () => 'bsg_' + randomBytes(24).toString('base64url');
@@ -31,7 +32,17 @@ function hubUrl(req: { headers: Record<string, unknown>; protocol: string }) {
   return `${proto}://${host}`;
 }
 
-export function agentCompose(url: string, token: string, docker: boolean) {
+export function agentCompose(url: string, token: string, docker: boolean, gpu = false) {
+  const gpuEnv = gpu ? '\n      NVIDIA_VISIBLE_DEVICES: all\n      NVIDIA_DRIVER_CAPABILITIES: utility' : '';
+  const gpuDeploy = gpu
+    ? `\n    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]`
+    : '';
   return `services:
   besigor-agent:
     image: ${config.agentImage}:${config.version}
@@ -43,9 +54,9 @@ export function agentCompose(url: string, token: string, docker: boolean) {
     security_opt: [no-new-privileges:true]
     environment:
       HUB_URL: ${url}
-      TOKEN: ${token}
+      TOKEN: ${token}${gpuEnv}
     volumes:
-      - /:/host:ro,rslave${docker ? '\n      - /var/run/docker.sock:/var/run/docker.sock:ro' : ''}
+      - /:/host:ro,rslave${docker ? '\n      - /var/run/docker.sock:/var/run/docker.sock:ro' : ''}${gpuDeploy}
     logging:
       driver: json-file
       options: { max-size: "5m", max-file: "2" }
@@ -88,6 +99,7 @@ export function registerApi(app: FastifyInstance, db: DB, agents: AgentHub, aler
         live: st.live ?? null,
         outdated: isOutdated(host?.version, config.version),
         docker: !!row.docker,
+        gpu: !!row.gpu,
         traffic: (() => {
           const t = trafficSummary(db, row.id);
           return t ? { used: t.used, limit: t.limit } : null;
@@ -108,23 +120,24 @@ export function registerApi(app: FastifyInstance, db: DB, agents: AgentHub, aler
       return view(row);
     });
 
-    const instructions = (req: { headers: Record<string, unknown>; protocol: string }, token: string, docker: boolean) => {
+    const instructions = (req: { headers: Record<string, unknown>; protocol: string }, token: string, docker: boolean, gpu: boolean) => {
       const url = hubUrl(req);
-      return { token, install: installCommand(url, token, docker), compose: agentCompose(url, token, docker), hubUrl: url, docker };
+      return { token, install: installCommand(url, token, docker, gpu), compose: agentCompose(url, token, docker, gpu), hubUrl: url, docker, gpu };
     };
 
-    api.post<{ Body: { name?: string; docker?: boolean } }>('/api/servers', async (req, reply) => {
+    api.post<{ Body: { name?: string; docker?: boolean; gpu?: boolean } }>('/api/servers', async (req, reply) => {
       const name = (req.body?.name ?? '').trim().slice(0, 64);
       if (!name) return reply.code(400).send({ error: 'Укажите имя сервера' });
       const docker = req.body?.docker !== false;
+      const gpu = req.body?.gpu === true;
       const id = randomUUID();
       const token = newToken();
       const sort = (db.prepare('SELECT COALESCE(MAX(sort), 0) + 1 AS s FROM servers').get() as { s: number }).s;
-      db.prepare('INSERT INTO servers (id, name, token_hash, created_at, sort, docker) VALUES (?, ?, ?, ?, ?, ?)').run(
-        id, name, sha256(token), Math.floor(Date.now() / 1000), sort, docker ? 1 : 0,
+      db.prepare('INSERT INTO servers (id, name, token_hash, created_at, sort, docker, gpu) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        id, name, sha256(token), Math.floor(Date.now() / 1000), sort, docker ? 1 : 0, gpu ? 1 : 0,
       );
       bus.publish({ type: 'servers' });
-      return { id, name, ...instructions(req, token, docker) };
+      return { id, name, ...instructions(req, token, docker, gpu) };
     });
 
     api.patch<{ Params: { id: string }; Body: { name?: string } }>('/api/servers/:id', async (req, reply) => {
@@ -138,15 +151,16 @@ export function registerApi(app: FastifyInstance, db: DB, agents: AgentHub, aler
 
     // A new token is also how the Docker access of a server changes: the agent
     // has to be reinstalled with (or without) the socket mounted anyway.
-    api.post<{ Params: { id: string }; Body: { docker?: boolean } }>('/api/servers/:id/token', async (req, reply) => {
-      const row = db.prepare('SELECT docker FROM servers WHERE id = ?').get(req.params.id) as { docker: number } | undefined;
+    api.post<{ Params: { id: string }; Body: { docker?: boolean; gpu?: boolean } }>('/api/servers/:id/token', async (req, reply) => {
+      const row = db.prepare('SELECT docker, gpu FROM servers WHERE id = ?').get(req.params.id) as { docker: number; gpu: number } | undefined;
       if (!row) return reply.code(404).send({ error: 'not found' });
       const docker = typeof req.body?.docker === 'boolean' ? req.body.docker : !!row.docker;
+      const gpu = typeof req.body?.gpu === 'boolean' ? req.body.gpu : !!row.gpu;
       const token = newToken();
-      db.prepare('UPDATE servers SET token_hash = ?, docker = ? WHERE id = ?').run(sha256(token), docker ? 1 : 0, req.params.id);
+      db.prepare('UPDATE servers SET token_hash = ?, docker = ?, gpu = ? WHERE id = ?').run(sha256(token), docker ? 1 : 0, gpu ? 1 : 0, req.params.id);
       agents.kick(req.params.id);
       bus.publish({ type: 'servers' });
-      return instructions(req, token, docker);
+      return instructions(req, token, docker, gpu);
     });
 
     api.delete<{ Params: { id: string } }>('/api/servers/:id', async (req, reply) => {

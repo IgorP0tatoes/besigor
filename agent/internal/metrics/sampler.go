@@ -64,6 +64,7 @@ func (s *Sampler) Collect(now time.Time) Interval {
 	live := Sample{
 		TS:  now.Unix(),
 		CPU: cpu.busy, CPUUser: cpu.user, CPUSys: cpu.sys, CPUIowait: cpu.iowait, CPUSteal: cpu.steal,
+		CPUTemp: readCPUTemp(p),
 		Load:    readLoad(p),
 		MemUsed: mem.used, MemTotal: mem.total, MemBuffCache: mem.buffCache,
 		SwapUsed: mem.swapUsed, SwapTotal: mem.swapTotal,
@@ -71,6 +72,7 @@ func (s *Sampler) Collect(now time.Time) Interval {
 		DiskRead:  uint64(float64(iv.ReadBytes) / secs),
 		DiskWrite: uint64(float64(iv.WrtBytes) / secs),
 		Uptime:    uptime(p),
+		GPUs:      readGPUs(p),
 		Net:       make([]NetIface, 0, len(names)),
 	}
 	for _, n := range names {

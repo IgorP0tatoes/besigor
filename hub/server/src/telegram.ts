@@ -343,7 +343,11 @@ export class TelegramBot implements Notifier {
         return `🔴 <b>${esc(s.name)}</b>${muted} · ${ago}`;
       }
       const ram = l.memTotal ? (l.memUsed / l.memTotal) * 100 : 0;
-      return `🟢 <b>${esc(s.name)}</b>${muted}\n     CPU ${fmtNum(l.cpu, 0)}% · RAM ${fmtNum(ram, 0)}% · Диск ${fmtNum(worstDiskPct(l), 0)}%`;
+      const temps: string[] = [];
+      if (typeof l.cpuTemp === 'number') temps.push(`${fmtNum(l.cpuTemp, 0)}°C`);
+      if (l.gpus?.length) temps.push(`GPU ${fmtNum(Math.max(...l.gpus.map((g) => g.temp)), 0)}°C`);
+      const tempPart = temps.length ? ` · ${temps.join(' · ')}` : '';
+      return `🟢 <b>${esc(s.name)}</b>${muted}\n     CPU ${fmtNum(l.cpu, 0)}% · RAM ${fmtNum(ram, 0)}% · Диск ${fmtNum(worstDiskPct(l), 0)}%${tempPart}`;
     });
     return {
       text: `<b>Общий статус</b>\n\n${lines.join('\n') || 'Серверов пока нет.'}`,
@@ -373,14 +377,25 @@ export class TelegramBot implements Notifier {
     lines.push('');
     if (l) {
       const root = l.disks?.find((d) => d.mount === '/') ?? l.disks?.[0];
+      const cpuTemp = typeof l.cpuTemp === 'number' ? ` · ${fmtNum(l.cpuTemp, 0)}°C` : '';
       lines.push(
-        `CPU: <b>${fmtNum(l.cpu, 1)}%</b> · steal ${fmtNum(l.cpuSteal, 1)}%`,
+        `CPU: <b>${fmtNum(l.cpu, 1)}%</b>${cpuTemp} · steal ${fmtNum(l.cpuSteal, 1)}%`,
         `RAM: <b>${fmtBytes(l.memUsed)}</b> из ${fmtBytes(l.memTotal)}`,
         root ? `Диск: <b>${fmtBytes(root.used)}</b> из ${fmtBytes(root.total)} (${fmtNum(worstDiskPct(l), 0)}%)` : 'Диск: —',
         `Сеть: ↓ ${fmtBits(l.rx)} · ↑ ${fmtBits(l.tx)}`,
         `Load: ${l.load.map((v) => fmtNum(v, 2)).join(' · ')}`,
         `Аптайм: ${fmtDuration(l.uptime)}`,
       );
+      if (l.gpus?.length) {
+        for (const g of l.gpus) {
+          const parts = [`<b>${fmtNum(g.temp, 0)}°C</b>`];
+          if (typeof g.util === 'number') parts.push(`${fmtNum(g.util, 0)}%`);
+          if (g.memTotal) parts.push(`${fmtBytes(g.memUsed ?? 0)}/${fmtBytes(g.memTotal)}`);
+          if (typeof g.power === 'number') parts.push(`${fmtNum(g.power, 0)} Вт`);
+          const label = l.gpus.length > 1 ? `GPU ${g.index}` : 'GPU';
+          lines.push(`${label}: ${parts.join(' · ')} (${esc(g.name)})`);
+        }
+      }
     } else if (s.last_seen) {
       lines.push(`Последний раз в сети ${fmtDuration(Math.floor(Date.now() / 1000) - s.last_seen)} назад`);
     } else {

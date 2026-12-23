@@ -4,6 +4,7 @@ import { api, ApiError } from '../lib/api';
 
 export interface TokenResult {
   docker: boolean;
+  gpu: boolean;
   token: string;
   install: string;
   compose: string;
@@ -20,6 +21,21 @@ export function DockerChoice({ value, onChange }: { value: boolean; onChange: (v
       <button type="button" role="radio" aria-checked={!value} className={`choice-card ${!value ? 'on' : ''}`} onClick={() => onChange(false)}>
         <b>Без Docker</b>
         <span>Только метрики сервера: CPU, память, диски, сеть, проверки. К контейнерам агент доступа не получит.</span>
+      </button>
+    </div>
+  );
+}
+
+export function GpuChoice({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <div className="choice" role="radiogroup" aria-label="Мониторинг NVIDIA GPU">
+      <button type="button" role="radio" aria-checked={!value} className={`choice-card ${!value ? 'on' : ''}`} onClick={() => onChange(false)}>
+        <b>Автоопределение</b>
+        <span>CPU и AMD/Intel GPU читаются сами. Скрипт установки также подключит NVIDIA GPU, если на сервере настроен nvidia-container-toolkit.</span>
+      </button>
+      <button type="button" role="radio" aria-checked={value} className={`choice-card ${value ? 'on' : ''}`} onClick={() => onChange(true)}>
+        <b>С NVIDIA GPU</b>
+        <span>Добавляет флаг --gpu и блок проброса NVIDIA в docker-compose.yml (требует установленный nvidia-container-toolkit).</span>
       </button>
     </div>
   );
@@ -61,6 +77,7 @@ export function InstallSteps({ result }: { result: TokenResult }) {
 export function AddServerDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState('');
   const [docker, setDocker] = useState(true);
+  const [gpu, setGpu] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<TokenResult | null>(null);
@@ -70,7 +87,7 @@ export function AddServerDialog({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError('');
     try {
-      setResult(await api<TokenResult>('/api/servers', { method: 'POST', json: { name, docker } }));
+      setResult(await api<TokenResult>('/api/servers', { method: 'POST', json: { name, docker, gpu } }));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Не удалось создать сервер');
     } finally {
@@ -91,6 +108,10 @@ export function AddServerDialog({ onClose }: { onClose: () => void }) {
           <div className="field" style={{ marginTop: 16 }}>
             <label>Давать агенту доступ к Docker-контейнерам?</label>
             <DockerChoice value={docker} onChange={setDocker} />
+          </div>
+          <div className="field" style={{ marginTop: 16 }}>
+            <label>Видеокарты NVIDIA</label>
+            <GpuChoice value={gpu} onChange={setGpu} />
           </div>
           <div className="form-error" style={{ marginTop: 10 }}>
             {error}

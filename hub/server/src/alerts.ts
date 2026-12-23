@@ -10,14 +10,14 @@ import type { Container, HostInfo, Sample } from './types.js';
 export type Category = 'offline' | 'resources' | 'traffic' | 'containers' | 'probes';
 export const CATEGORIES: Record<Category, string> = {
   offline: 'Офлайн и восстановление',
-  resources: 'Ресурсы: CPU, RAM, диск, load',
+  resources: 'Ресурсы: CPU, RAM, диск, load, температуры',
   traffic: 'Трафик',
   containers: 'Контейнеры',
   probes: 'Сетевые проверки',
 };
 
 export type AlertType =
-  | 'status' | 'cpu' | 'ram' | 'disk' | 'load' | 'net'
+  | 'status' | 'cpu' | 'ram' | 'disk' | 'load' | 'net' | 'cpu_temp' | 'gpu_temp'
   | 'container_down' | 'container_restarts'
   | 'probe_down' | 'probe_latency' | 'probe_loss' | 'cert_expiry'
   | 'traffic_quota';
@@ -43,6 +43,8 @@ export const ALERT_DEFS: Record<AlertType, AlertDef> = {
   ram: { label: 'Память', category: 'resources', unit: '%', hasValue: true, min: 1, max: 99, step: 1, maxMinutes: 60, defaults: { enabled: true, value: 90, minutes: 10 } },
   cpu: { label: 'Процессор', category: 'resources', unit: '%', hasValue: true, min: 1, max: 99, step: 1, maxMinutes: 60, defaults: { enabled: false, value: 90, minutes: 10 } },
   load: { label: 'Load average', category: 'resources', unit: '× ядер', hasValue: true, min: 0.5, max: 10, step: 0.1, maxMinutes: 60, defaults: { enabled: false, value: 2, minutes: 10 } },
+  cpu_temp: { label: 'Температура CPU', category: 'resources', unit: '°C', hasValue: true, min: 40, max: 110, step: 1, maxMinutes: 60, defaults: { enabled: false, value: 85, minutes: 5 } },
+  gpu_temp: { label: 'Температура GPU', category: 'resources', unit: '°C', hasValue: true, min: 40, max: 110, step: 1, maxMinutes: 60, defaults: { enabled: false, value: 80, minutes: 5 } },
   net: { label: 'Сетевой трафик', category: 'traffic', unit: 'Мбит/с', hasValue: true, min: 1, max: 10000, step: 1, maxMinutes: 60, defaults: { enabled: false, value: 100, minutes: 10 } },
   container_down: { label: 'Контейнер остановился', category: 'containers', unit: '', hasValue: false, min: 0, max: 0, step: 0, maxMinutes: 30, defaults: { enabled: true, value: 0, minutes: 1 } },
   container_restarts: { label: 'Рестарты контейнера', category: 'containers', unit: 'раз', hasValue: true, min: 1, max: 20, step: 1, maxMinutes: 60, defaults: { enabled: true, value: 3, minutes: 10 } },
@@ -114,8 +116,8 @@ export function setMute(db: DB, serverId: string, hours: number | null) {
 const pctOf = (used: number, total: number) => (total > 0 ? (used / total) * 100 : 0);
 export const worstDiskPct = (s: Sample) => Math.max(0, ...(s.disks ?? []).map((d) => pctOf(d.used, d.total)));
 
-/** Current value of a metric alert for one live sample. */
-function metric(type: AlertType, s: Sample, cores: number): number {
+/** Current value of a metric alert for one live sample, or null if absent. */
+function metric(type: AlertType, s: Sample, cores: number): number | null {
   switch (type) {
     case 'cpu':
       return s.cpu;
@@ -127,8 +129,12 @@ function metric(type: AlertType, s: Sample, cores: number): number {
       return s.load[0] / Math.max(1, cores);
     case 'net':
       return ((s.rx + s.tx) * 8) / 1e6;
+    case 'cpu_temp':
+      return typeof s.cpuTemp === 'number' ? s.cpuTemp : null;
+    case 'gpu_temp':
+      return s.gpus?.length ? Math.max(...s.gpus.map((g) => g.temp)) : null;
     default:
-      return 0;
+      return null;
   }
 }
 
@@ -138,6 +144,9 @@ function fmtMetric(type: AlertType, v: number) {
       return `${fmtNum(v, 2)} × ядер`;
     case 'net':
       return `${fmtNum(v, v >= 100 ? 0 : 1)} Мбит/с`;
+    case 'cpu_temp':
+    case 'gpu_temp':
+      return `${fmtNum(v, 1)} °C`;
     default:
       return `${fmtNum(v, 1)} %`;
   }
@@ -421,7 +430,9 @@ export class AlertEngine {
       const window = hist.filter((s) => s.ts >= from);
       // need samples covering (almost) the whole window before judging
       if (!window.length || window[0]!.ts > from + 20) continue;
-      const avg = window.reduce((sum, s) => sum + metric(c.type, s, cores), 0) / window.length;
+      const vals = window.map((s) => metric(c.type, s, cores)).filter((v): v is number => v !== null);
+      if (!vals.length) continue;
+      const avg = vals.reduce((sum, v) => sum + v, 0) / vals.length;
       const firing = this.state(srv.id, c.type);
       if (avg > c.value && !firing) {
         this.fire(srv.id, c.type, now, avg);
